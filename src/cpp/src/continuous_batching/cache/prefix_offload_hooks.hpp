@@ -59,6 +59,26 @@ public:
         (void)parent_hash;
         (void)has_parent;
     }
+
+    /**
+     * @brief Asks whether the device block with this prefix hash may leave the sequence that holds it.
+     *
+     * Used when a running sequence gives up its older linear attention checkpoints: the block then stays in the device prefix cache
+     * until it is overwritten, so this only decides when a checkpoint is no longer needed by its running sequence.
+     * @return false while the contents are neither in the store nor copied out to the writer queue although the write policy writes a
+     * block when it is completed (a dropped write: the caller keeps the block and asks again later). The default says yes.
+     * Called with the block manager lock held, so it must not call back into the block manager.
+     */
+    virtual bool can_release_block(size_t hash) {
+        (void)hash;
+        return true;
+    }
+
+    /// Offers the block of a completed checkpoint to the store again (after a refused can_release_block()). Default: nothing.
+    virtual void retry_store(size_t hash, const BlocksPerLayer& blocks) {
+        (void)hash;
+        (void)blocks;
+    }
 };
 
 /**

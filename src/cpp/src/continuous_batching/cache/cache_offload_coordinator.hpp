@@ -56,6 +56,11 @@ public:
         return m_kv != nullptr || m_la != nullptr;
     }
 
+    /// Whether the linear attention cache has a tier (the older checkpoints of a sequence are then in the store).
+    bool has_linear_attention_tier() const {
+        return m_la != nullptr;
+    }
+
     /**
      * @brief Opens the store of the KV cache and, for a hybrid model, of the linear attention cache together, creates
      * their offload tiers and attaches each to its block manager.

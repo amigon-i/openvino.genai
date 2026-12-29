@@ -159,6 +159,18 @@ public:
         m_store_completed_blocks = enabled;
     }
 
+    /// With a write-through policy a completed block may leave its sequence only once its contents are stored or queued (the queue
+    /// holds a host copy until the writer has handed it to the store); with ON_EVICT the overwrite path stores it later, so always yes.
+    bool can_release_block(std::size_t hash) override {
+        return !m_store_completed_blocks || contains(hash);
+    }
+
+    void retry_store(std::size_t hash, const BlocksPerLayer& blocks) override {
+        if (m_store_completed_blocks) {
+            queue_store(hash, blocks, "retry");
+        }
+    }
+
     void on_prefix_link(std::size_t hash, std::size_t parent_hash, bool has_parent) override {
         if (!m_track_chains) {
             return;

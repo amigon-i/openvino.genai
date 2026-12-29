@@ -4,7 +4,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <list>
@@ -250,8 +252,70 @@ public:
         if (config.cache_offload.has_value()) {
             orchestrator->enable_cache_offload(*config.cache_offload, allocation_device);
         }
+        orchestrator->configure_la_device_checkpoints(config, cache_interval, read_la_device_checkpoints_env());
 
         return orchestrator;
+    }
+
+    /// Name of the environment variable that limits the linear attention checkpoints a running sequence keeps on the device.
+    static constexpr const char* LA_DEVICE_CHECKPOINTS_ENV = "OV_GENAI_LA_DEVICE_CHECKPOINTS";
+
+    /**
+     * @brief Reads OV_GENAI_LA_DEVICE_CHECKPOINTS: the number of newest linear attention checkpoints of a running sequence that stay
+     * in the device cache. Unset or empty means 0 = off.
+     * @throws ov::Exception if the value is not a non-negative integer.
+     */
+    static size_t read_la_device_checkpoints_env() {
+        const char* value = std::getenv(LA_DEVICE_CHECKPOINTS_ENV);
+        if (value == nullptr || *value == '\0') {
+            return 0;
+        }
+        const std::string text(value);
+        const bool digits_only = std::all_of(text.begin(), text.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        });
+        OPENVINO_ASSERT(digits_only && text.size() <= 18,
+                        LA_DEVICE_CHECKPOINTS_ENV,
+                        " must be a non-negative integer (0 = off), got '",
+                        text,
+                        "'");
+        return static_cast<size_t>(std::stoull(text));
+    }
+
+    /**
+     * @brief Makes a running sequence keep only the newest @p limit linear attention checkpoints in the device cache.
+     *
+     * The older checkpoints are released once the offload tier has stored them or has them queued, so the tier must exist for the
+     * linear attention cache; the device pool of that cache is then sized by @p limit plus the rows one scheduler chunk writes. The
+     * limit is ignored (and logged) when the model has no linear attention cache, prefix caching is off or the cache offload is off.
+     * @param config Scheduler configuration after create() normalized it.
+     * @param cache_interval Tokens between two linear attention checkpoints.
+     * @param limit Newest checkpoints kept per sequence; 0 = off.
+     */
+    void configure_la_device_checkpoints(const SchedulerConfig& config, size_t cache_interval, size_t limit) {
+        if (limit == 0) {
+            return;
+        }
+        const auto la_it = m_block_managers.find(CacheType::LINEAR_ATTENTION_CACHE);
+        if (la_it == m_block_managers.end() || !config.enable_prefix_caching || cache_interval == 0 ||
+            !m_offload->has_linear_attention_tier()) {
+            GENAI_INFO("%s=%zu is ignored: it needs a hybrid model, prefix caching and a cache offload",
+                       LA_DEVICE_CHECKPOINTS_ENV,
+                       limit);
+            return;
+        }
+        // The headroom is what one scheduler chunk writes; it is unknown (the pool is sized for the whole prompt) when the chunk
+        // is not bounded.
+        size_t headroom = std::numeric_limits<size_t>::max();
+        if (config.dynamic_split_fuse && config.max_num_batched_tokens != std::numeric_limits<size_t>::max()) {
+            headroom = (config.max_num_batched_tokens + cache_interval - 1) / cache_interval + 2 + config.max_num_seqs;
+        }
+        la_it->second->set_device_checkpoint_limit(limit, headroom);
+        GENAI_INFO("Linear attention device checkpoints: limit=%zu headroom_rows=%lld interval=%zu max_num_batched_tokens=%zu",
+                   limit,
+                   headroom == std::numeric_limits<size_t>::max() ? -1LL : static_cast<long long>(headroom),
+                   cache_interval,
+                   config.max_num_batched_tokens);
     }
 
     /**

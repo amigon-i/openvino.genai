@@ -960,6 +960,11 @@ private:
     size_t m_fixed_blocks_per_sequence = 0;  /// When > 0, each sequence gets exactly this many blocks.
     size_t m_max_total_blocks = 0;  /// When > 0, the pool may never grow beyond this many blocks.
     bool m_restore_latest_prefix_block_only = false;
+    // See set_device_checkpoint_limit(); 0 = off (every checkpoint of a sequence stays in its block table).
+    size_t m_device_checkpoint_limit = 0;
+    size_t m_device_checkpoint_headroom = std::numeric_limits<size_t>::max();
+    size_t m_checkpoints_released = 0;
+    size_t m_checkpoint_releases_refused = 0;
     // TODO: caching time can probably be improved if we use the prefix tree
     std::map<uint64_t, BlocksPerLayer> m_prefix_hash_to_cached_blocks;
     std::map<size_t, size_t> m_cached_content_length_ref_counts;
@@ -1323,6 +1328,41 @@ public:
     }
 
     /**
+     * @brief Makes a sequence of this (linear-attention checkpoint) manager keep at most @p limit checkpoints (rows) in its block table.
+     *
+     * After a forward pass the rows in front of the newest @p limit ones are released to the allocator: a row with a published hash goes
+     * to the overwritable store like the rows of a finished sequence (the device prefix cache keeps it until the space is needed, and the
+     * offload observer stores it then if it is not stored already). The device footprint of a long prompt is then the newest checkpoints
+     * plus the rows one scheduler chunk writes, not one row per interval of the prompt. A row is released only when the observer says its
+     * contents are stored or on their way (IOverwrittenBlockObserver::can_release_block); until then it stays, which only costs device
+     * memory. Without an observer nothing is released.
+     * @param limit Newest checkpoints kept per sequence (>= 1); 0 = off (the default). Only for a manager that restores the latest block only.
+     * @param headroom_rows Rows one forward pass can write on top of those (scheduler chunk / interval, plus a margin), used to size the
+     * pool in ensure_sequence_token_capacity() and grow_capacity_by_tokens(); size_t max = unknown (the pool is sized for the whole prompt).
+     */
+    void set_device_checkpoint_limit(size_t limit, size_t headroom_rows = std::numeric_limits<size_t>::max()) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        OPENVINO_ASSERT(limit == 0 || m_restore_latest_prefix_block_only,
+                        "A device checkpoint limit applies to a linear-attention checkpoint manager only");
+        m_device_checkpoint_limit = limit;
+        m_device_checkpoint_headroom = headroom_rows;
+    }
+
+    size_t get_device_checkpoint_limit() const {
+        return m_device_checkpoint_limit;
+    }
+
+    /// Checkpoints released from running sequences since the manager was created.
+    size_t get_num_checkpoints_released() const {
+        return m_checkpoints_released;
+    }
+
+    /// Releases that were refused because the offload tier had not stored (or queued) the row yet.
+    size_t get_num_checkpoint_releases_refused() const {
+        return m_checkpoint_releases_refused;
+    }
+
+    /**
      * Gets the block table for a given sequence.
      * @param seq_id The identifier of an ov::genai::Sequence.
      * @return A vector of per-layer block tables occupied by this sequence.
@@ -1392,6 +1432,9 @@ public:
         live_state.endpoint = endpoint;
         ++live_state.generation;
         live_state.is_empty = endpoint == 0;
+        if (m_device_checkpoint_limit > 0 && m_restore_latest_prefix_block_only && m_link_observer != nullptr) {
+            release_old_linear_attention_checkpoints_unlocked(seq_id);
+        }
     }
 
     size_t get_block_table_logical_start(uint64_t seq_id) const {
@@ -1666,6 +1709,12 @@ public:
      * @return Whether the pool actually grew.
      */
     bool grow_capacity_by_tokens(size_t num_tokens) {
+        if (m_device_checkpoint_limit > 0 && m_device_checkpoint_headroom != std::numeric_limits<size_t>::max() &&
+            m_allocator.num_free_blocks(0) >= m_device_checkpoint_headroom) {
+            // The pool already holds the rows the next forward pass can write (rows released from sequences count as free),
+            // so it is not grown by one row per KV growth step.
+            return false;
+        }
         size_t additional_blocks = (num_tokens + m_block_size - 1) / m_block_size;
         return increase_block_count_up_to(get_total_block_count() + additional_blocks);
     }
@@ -1680,7 +1729,15 @@ public:
             if (tokens_per_sequence == 0 || num_sequences == 0) {
                 continue;
             }
-            const size_t blocks_per_sequence = (tokens_per_sequence + m_block_size - 1) / m_block_size;
+            size_t blocks_per_sequence = (tokens_per_sequence + m_block_size - 1) / m_block_size;
+            if (m_device_checkpoint_limit > 0 && m_device_checkpoint_headroom != std::numeric_limits<size_t>::max()) {
+                // A sequence holds its newest checkpoints plus the rows one forward pass writes, not one per interval of the prompt.
+                const size_t headroom = m_device_checkpoint_headroom;
+                blocks_per_sequence = std::min(blocks_per_sequence,
+                                               m_device_checkpoint_limit > std::numeric_limits<size_t>::max() - headroom
+                                                   ? std::numeric_limits<size_t>::max()
+                                                   : m_device_checkpoint_limit + headroom);
+            }
             OPENVINO_ASSERT(blocks_per_sequence <= std::numeric_limits<size_t>::max() / num_sequences,
                             "Requested sequence token capacity exceeds size_t range");
             OPENVINO_ASSERT(required_blocks <= std::numeric_limits<size_t>::max() - blocks_per_sequence * num_sequences,
@@ -3084,6 +3141,86 @@ public:
     }
 
 private:
+    /**
+     * @brief Releases the rows of @p seq_id in front of its newest m_device_checkpoint_limit ones (see set_device_checkpoint_limit()).
+     * Called with the manager lock held, after the forward pass was published (publish_completed_blocks has already offered every
+     * completed row to the offload observer, which copies it out under this same lock).
+     *
+     * This is safe because the forward pass of a sequence reads only its live row (the paging data names one read row and the rows it
+     * writes), the older rows are complete and no longer written. The table keeps its logical start (as after a restore, which also
+     * starts in the middle), so every table position is a logical position minus that start. A row that is shared with another
+     * sequence only loses this sequence's reference.
+     * @return Rows released.
+     */
+    size_t release_old_linear_attention_checkpoints_unlocked(uint64_t seq_id) {
+        const auto table_it = m_block_table.find(seq_id);
+        const auto live_it = m_linear_attention_live_states.find(seq_id);
+        if (table_it == m_block_table.end() || live_it == m_linear_attention_live_states.end() ||
+            live_it->second.rows.empty() || table_it->second.size() != m_num_layers || table_it->second.front().empty()) {
+            return 0;
+        }
+        // A speculative verification owns scratch rows and a headroom that index the table: leave such a sequence alone.
+        if (m_temporary_block_table.count(seq_id) != 0 || m_linear_attention_headroom.count(seq_id) != 0 ||
+            m_temporary_window_sizes.count(seq_id) != 0) {
+            return 0;
+        }
+        auto& table = table_it->second;
+        const CacheBlock::Ptr& live_row = live_it->second.rows.front();
+        size_t live_position = table.front().size();
+        for (size_t position = table.front().size(); position-- > 0;) {
+            if (table.front()[position] == live_row) {
+                live_position = position;
+                break;
+            }
+        }
+        if (live_position == table.front().size() || live_position + 1 <= m_device_checkpoint_limit) {
+            return 0;
+        }
+        const size_t wanted = live_position + 1 - m_device_checkpoint_limit;
+        std::vector<BlocksPerLayer> released;
+        released.reserve(wanted);
+        for (size_t position = 0; position < wanted; ++position) {
+            BlocksPerLayer rows;
+            rows.reserve(m_num_layers);
+            for (size_t layer = 0; layer < m_num_layers; ++layer) {
+                rows.push_back(table[layer][position]);
+            }
+            if (rows.front()->has_published_hash()) {
+                const uint64_t hash = rows.front()->get_hash();
+                if (!m_link_observer->can_release_block(hash)) {
+                    // The write of this row was dropped (writer queue full) or is not made: offer it again, and keep the row if it
+                    // is still not safe to release.
+                    m_link_observer->retry_store(hash, rows);
+                    if (!m_link_observer->can_release_block(hash)) {
+                        ++m_checkpoint_releases_refused;
+                        break;
+                    }
+                }
+            }
+            released.push_back(std::move(rows));
+        }
+        if (released.empty()) {
+            return 0;
+        }
+        for (const BlocksPerLayer& rows : released) {
+            free_cached_blocks(rows);
+        }
+        for (auto& layer_table : table) {
+            layer_table.erase(layer_table.begin(), layer_table.begin() + static_cast<std::ptrdiff_t>(released.size()));
+        }
+        m_block_table_logical_start[seq_id] = get_block_table_logical_start_unlocked(seq_id) + released.size();
+        // The first row of the table was the only one that could be inexact (a restore at a position inside an interval).
+        m_inexact_restored_checkpoint.erase(seq_id);
+        m_prefix_restore_releases.erase(seq_id);  // its prepared releases describe the table as the restore left it
+        m_checkpoints_released += released.size();
+        GENAI_DEBUG("[KV_TRACE] la_checkpoints_release seq=%llu released=%zu kept=%zu logical_start=%zu",
+                    static_cast<unsigned long long>(seq_id),
+                    released.size(),
+                    table.front().size(),
+                    get_block_table_logical_start_unlocked(seq_id));
+        return released.size();
+    }
+
     PrefixRestorePlan get_prefix_restore_plan_unlocked(SequenceGroup::Ptr group, size_t max_cache_token_position) const {
         PrefixRestorePlan plan;
         if (!m_enable_prefix_caching || max_cache_token_position == 0) {
