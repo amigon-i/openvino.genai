@@ -960,6 +960,8 @@ private:
     size_t m_fixed_blocks_per_sequence = 0;  /// When > 0, each sequence gets exactly this many blocks.
     size_t m_max_total_blocks = 0;  /// When > 0, the pool may never grow beyond this many blocks.
     bool m_restore_latest_prefix_block_only = false;
+    /// See set_partial_tail_reuse().
+    bool m_partial_tail_reuse = false;
     // TODO: caching time can probably be improved if we use the prefix tree
     std::map<uint64_t, BlocksPerLayer> m_prefix_hash_to_cached_blocks;
     std::map<size_t, size_t> m_cached_content_length_ref_counts;
@@ -1320,6 +1322,20 @@ public:
         std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
         m_allocator.set_overwritten_block_observer(observer);
         m_link_observer = observer;
+    }
+
+    /**
+     * @brief Registers the partially filled last block of a prompt under the hash of the prompt, so that a request with
+     * the same prompt restores it and has one token left to compute instead of up to block_size - 1.
+     *
+     * The sequence that produced the block continues in a copy of it, and a request that restored it recomputes
+     * the last prompt token in a copy as well, so the registered block keeps the content the prompt forward pass wrote.
+     * It has no effect on a manager that restores only the latest prefix block (linear attention), on one with a fixed
+     * number of blocks per sequence, and on sequences with their own publication policy. Call before the first request.
+     */
+    void set_partial_tail_reuse(bool enabled) {
+        std::lock_guard<std::mutex> lock(m_cached_blocks_map_mutex);
+        m_partial_tail_reuse = enabled;
     }
 
     /**
@@ -2567,6 +2583,14 @@ public:
             if (num_physical_blocks > num_required_blocks) {
                 free_sequence_partially(seq_id, num_physical_blocks - num_required_blocks);
             }
+            // The restored tail block of the prompt keeps its registration: the last prompt token is recomputed in
+            // a copy of it (see last_block_requires_copy_on_write), so the registered block is never rewritten.
+            const auto table_after_it = m_block_table.find(seq_id);
+            if (table_after_it != m_block_table.end() && !table_after_it->second.empty() &&
+                !table_after_it->second[0].empty() &&
+                partial_tail_copy_before_recompute(sequence, seq_group->get_context_len(), table_after_it->second[0].back())) {
+                continue;
+            }
             invalidate_rolled_back_last_block(seq_id, seq_group->get_context_len());
         }
     }
@@ -2717,7 +2741,10 @@ public:
         if (processed_after <= processed_before) {
             return;
         }
-        if (!m_enable_prefix_caching || processed_before / m_block_size == processed_after / m_block_size) {
+        // The forward pass that ends the prompt completes its partially filled last block as well.
+        const bool partial_tail_event = partial_tail_publication_wanted(sequence, processed_before, processed_after);
+        if (!m_enable_prefix_caching ||
+            (processed_before / m_block_size == processed_after / m_block_size && !partial_tail_event)) {
             return;
         }
 
@@ -2817,6 +2844,9 @@ public:
                 m_link_observer->on_blocks_published(hash, blocks);
             }
         }
+        if (partial_tail_event) {
+            publish_partial_prompt_tail(sequence, block_table_it->second);
+        }
     }
 
     bool restore_cached_blocks(SequenceGroup::Ptr group) {
@@ -2890,6 +2920,12 @@ public:
         std::vector<size_t> chain_lengths;
         for (size_t content_len = m_block_size; content_len <= chain_limit; content_len += m_block_size) {
             chain_lengths.push_back(content_len);
+        }
+        // The partially filled last block of the prompt is part of the chain, under the hash of the prompt alone, so that a hit
+        // leaves one token to compute. It is only asked for when the whole prompt may be restored: a lower ceiling cuts
+        // the chain at a block boundary.
+        if (chain_limit == group->get_prompt_len() && chain_limit % m_block_size != 0 && partial_tail_reuse_active(sequence)) {
+            chain_lengths.push_back(chain_limit);
         }
         std::vector<size_t> chain_hashes;
         chain_hashes.reserve(chain_lengths.size());
@@ -2966,7 +3002,8 @@ public:
 
         // @return false when the chain cannot be extended with the block ending at `content_len`.
         const auto extend_chain = [&](size_t content_len) {
-            const size_t block_tokens = m_restore_latest_prefix_block_only ? content_len : m_block_size;
+            const size_t block_tokens = m_restore_latest_prefix_block_only ? content_len
+                                        : (content_len % m_block_size != 0 ? content_len % m_block_size : m_block_size);
             const auto hash = sequence->get_hash(content_len, m_block_size);
             if (const auto held = pinned.find(hash); held != pinned.end()) {
                 chain.push_back(std::move(held->second));
@@ -3384,6 +3421,118 @@ private:
         return ((interval_end - 1) / m_block_size) * m_block_size;
     }
 
+    /// True when the last, partially filled block of the prompt of @p sequence is part of the prefix identity. Not for a manager
+    /// that restores only the latest block (linear attention), a fixed block count, or a sequence with its own publication
+    /// policy (speculative decoding keeps temporary blocks).
+    bool partial_tail_reuse_active(const Sequence::CPtr& sequence) const {
+        return m_partial_tail_reuse && m_enable_prefix_caching && !m_restore_latest_prefix_block_only &&
+               m_fixed_blocks_per_sequence == 0 &&
+               sequence->get_prefix_publication_limit() == std::numeric_limits<size_t>::max();
+    }
+
+    /// True for the forward pass that ends a prompt which does not end on a block boundary.
+    bool partial_tail_publication_wanted(const Sequence::Ptr& sequence,
+                                         size_t processed_before,
+                                         size_t processed_after) const {
+        if (!partial_tail_reuse_active(sequence)) {
+            return false;
+        }
+        const size_t prompt_len = sequence->get_sequence_group_ptr()->get_prompt_len();
+        return prompt_len % m_block_size != 0 && processed_before < prompt_len && processed_after >= prompt_len;
+    }
+
+    /// Tells the offload observer that the last block of the prompt is complete. The block already carries the hash of the
+    /// prompt alone, given when it was allocated; publish_completed_blocks() does the same for the full blocks. Called with
+    /// the manager lock held.
+    void publish_partial_prompt_tail(const Sequence::Ptr& sequence, const std::vector<BlocksPerLayer>& table) {
+        const size_t prompt_len = sequence->get_sequence_group_ptr()->get_prompt_len();
+        if (prompt_len == 0 || prompt_len > sequence->get_prefix_identity_length()) {
+            return;
+        }
+        const size_t logical_block_idx = (prompt_len - 1) / m_block_size;
+        const size_t logical_start = get_block_table_logical_start_unlocked(sequence->get_id());
+        if (logical_block_idx < logical_start || logical_block_idx - logical_start >= table[0].size()) {
+            return;
+        }
+        const size_t physical_block_idx = logical_block_idx - logical_start;
+        BlocksPerLayer blocks;
+        blocks.reserve(m_num_layers);
+        for (size_t layer_idx = 0; layer_idx < m_num_layers; ++layer_idx) {
+            blocks.push_back(table[layer_idx][physical_block_idx]);
+        }
+        const uint64_t hash = sequence->get_hash(prompt_len, m_block_size);
+        if (!blocks[0]->has_published_hash()) {
+            // A restore that leaves one token to compute can invalidate the registration of the restored block
+            // (invalidate_rolled_back_last_block); the forward pass that ends the prompt has just rewritten the block,
+            // so it is registered again and the request after the next one hits it as well.
+            if (m_prefix_hash_to_cached_blocks.find(hash) != m_prefix_hash_to_cached_blocks.end()) {
+                return;
+            }
+            for (const CacheBlock::Ptr& block : blocks) {
+                if (block->get_references_count() != 1) {
+                    return;
+                }
+            }
+            for (const CacheBlock::Ptr& block : blocks) {
+                block->set_hash(hash);
+            }
+            m_prefix_hash_to_cached_blocks[hash] = blocks;
+            register_cached_content_length(hash, prompt_len);
+            note_prefix_link(sequence, prompt_len, hash);
+            if (m_link_observer != nullptr) {
+                m_link_observer->on_blocks_published(hash, blocks);
+            }
+            return;
+        }
+        if (blocks[0]->get_hash() != hash) {
+            return;
+        }
+        const auto content_length_it = m_cached_hash_to_content_length.find(hash);
+        if (content_length_it == m_cached_hash_to_content_length.end() || content_length_it->second != prompt_len) {
+            return;
+        }
+        if (m_link_observer != nullptr) {
+            m_link_observer->on_blocks_published(hash, blocks);
+        }
+    }
+
+    /// The first generated token is about to be written into the block that holds the end of the prompt and is registered under
+    /// the hash of the prompt alone. Without a copy that block would be re-registered under the hash of the longer content, and
+    /// a later request with the same prompt would find no block for its last block. With it the sequence continues in a copy,
+    /// and the block stays registered and keeps the KV of the prompt.
+    bool partial_tail_needs_copy(const Sequence::CPtr& sequence,
+                                 size_t num_processed_tokens,
+                                 const CacheBlock::Ptr& last_block) const {
+        if (!partial_tail_reuse_active(sequence) || !last_block->has_published_hash()) {
+            return false;
+        }
+        const size_t prompt_len = sequence->get_sequence_group_ptr()->get_prompt_len();
+        if (prompt_len % m_block_size == 0 || num_processed_tokens < prompt_len) {
+            return false;
+        }
+        const auto content_length_it = m_cached_hash_to_content_length.find(last_block->get_hash());
+        return content_length_it != m_cached_hash_to_content_length.end() && content_length_it->second == prompt_len;
+    }
+
+    /// A request that hit the partially filled tail block of its prompt (in the device cache or restored from a store) recomputes
+    /// the last prompt token. Writing it into the registered block would requantize the other tokens of that block (u8 keys are
+    /// quantized per channel over a whole block on the GPU), so the block would drift with every hit and hits of the same prompt
+    /// would not see the same KV. The token is written into a copy instead; the registered block keeps its registration and content.
+    bool partial_tail_copy_before_recompute(const Sequence::CPtr& sequence,
+                                            size_t num_processed_tokens,
+                                            const CacheBlock::Ptr& last_block) const {
+        if (!partial_tail_reuse_active(sequence) || !last_block->has_published_hash() ||
+            last_block->get_references_count() != 1) {
+            return false;
+        }
+        const size_t prompt_len = sequence->get_sequence_group_ptr()->get_prompt_len();
+        if (prompt_len % m_block_size == 0 || num_processed_tokens + 1 != prompt_len) {
+            return false;
+        }
+        const auto content_length_it = m_cached_hash_to_content_length.find(last_block->get_hash());
+        return content_length_it != m_cached_hash_to_content_length.end() && content_length_it->second == prompt_len;
+    }
+
     static size_t get_processed_tokens_after_restore(size_t content_len, size_t prompt_len) {
         return content_len == prompt_len ? content_len - 1 : content_len;
     }
@@ -3409,6 +3558,10 @@ private:
             return false;
         }
         const auto& last_block = table_it->second[0].back();
+        if (partial_tail_needs_copy(sequence, num_processed_tokens, last_block) ||
+            partial_tail_copy_before_recompute(sequence, num_processed_tokens, last_block)) {
+            return true;
+        }
         const auto live_state_it = m_linear_attention_live_states.find(sequence->get_id());
         const bool is_published_linear_attention_live_row =
             m_restore_latest_prefix_block_only && last_block->has_published_hash() &&

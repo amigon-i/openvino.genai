@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <list>
@@ -14,6 +15,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -163,6 +165,28 @@ public:
 
     CacheOrchestrator() = default;
 
+    /// Name of the environment variable that turns on the reuse of the partially filled last block of a prompt.
+    static constexpr const char* kPartialTailReuseEnv = "OV_GENAI_PARTIAL_TAIL_REUSE";
+
+    /**
+     * @brief Parses the value of OV_GENAI_PARTIAL_TAIL_REUSE.
+     * @param value The value of the variable, or nullptr when it is not set (the feature is off).
+     * @return true for "1", false for "0" and for an unset or empty variable.
+     * @throws ov::Exception for any other value.
+     */
+    static bool parse_partial_tail_reuse(const char* value) {
+        if (value == nullptr || *value == '\0' || std::string_view(value) == "0") {
+            return false;
+        }
+        OPENVINO_ASSERT(std::string_view(value) == "1", kPartialTailReuseEnv, " must be 0 or 1, got '", value, "'");
+        return true;
+    }
+
+    /// Reads OV_GENAI_PARTIAL_TAIL_REUSE. Called once, when the orchestrator is created.
+    static bool partial_tail_reuse_from_env() {
+        return parse_partial_tail_reuse(std::getenv(kPartialTailReuseEnv));
+    }
+
     const CacheOffloadCoordinator& get_offload_coordinator() const {
         return *m_offload;
     }
@@ -238,7 +262,7 @@ public:
                config.enable_prefix_caching ? "true" : "false");
 
         if (kv_mgr) {
-            orchestrator->register_kv_cache(std::move(kv_mgr), config);
+            orchestrator->register_kv_cache(std::move(kv_mgr), config, partial_tail_reuse_from_env());
         }
         if (la_mgr) {
             orchestrator->register_linear_attention_cache(std::move(la_mgr), config, cache_interval,
@@ -1363,9 +1387,12 @@ private:
 
     /**
      * @brief Create a BlockManager for KV cache and register it with this orchestrator.
+     *
+     * @param partial_tail_reuse See BlockManager::set_partial_tail_reuse().
      */
     void register_kv_cache(std::unique_ptr<KVCacheManager> kv_manager,
-                           const SchedulerConfig& config) {
+                           const SchedulerConfig& config,
+                           bool partial_tail_reuse = false) {
         const bool per_layer_control = config.use_cache_eviction;
         const size_t num_block_table_layers = per_layer_control ? kv_manager->get_num_layers() : 1;
         auto block_manager = std::make_unique<BlockManager>(
@@ -1373,6 +1400,7 @@ private:
             config.enable_prefix_caching,
             kv_manager->get_block_size(),
             num_block_table_layers);
+        block_manager->set_partial_tail_reuse(partial_tail_reuse);
 
         register_cache_type(CacheType::KV_CACHE, std::move(kv_manager), std::move(block_manager),
                             per_layer_control);
