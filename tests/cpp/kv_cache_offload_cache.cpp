@@ -195,6 +195,7 @@ TEST(TestKVCacheOffloadCache, ReplacesTheLeastRecentlyReadBlockWhenTheStoreIsFul
     ASSERT_EQ(offload_cache->probe({1}), std::vector<bool>({true}));
     offload_cache->prefetch({1});
     ASSERT_TRUE(offload_cache->load_into(/*hash=*/1, /*block_index=*/3));
+    ASSERT_TRUE(offload_cache->flush_loads());
     offload_cache->release_prefetched();
 
     fixture.fill_block(2, /*seed=*/3);
@@ -352,6 +353,7 @@ TEST(TestKVCacheOffloadCache, LoadsStoredContentsIntoAnotherBlock) {
 
     offload_cache->prefetch({77});
     ASSERT_TRUE(offload_cache->load_into(/*hash=*/77, /*block_index=*/2));
+    ASSERT_TRUE(offload_cache->flush_loads());
 
     EXPECT_EQ(fixture.cache_manager->read_block(2), expected);
     EXPECT_EQ(offload_cache->get_statistics().num_loaded, 1);
@@ -371,6 +373,7 @@ TEST(TestKVCacheOffloadCache, LoadServesOnlyBlocksThatArePrefetchedOrStillQueued
 
     offload_cache->prefetch({77});
     ASSERT_TRUE(offload_cache->load_into(/*hash=*/77, /*block_index=*/2));
+    ASSERT_TRUE(offload_cache->flush_loads());
     EXPECT_EQ(fixture.cache_manager->read_block(2), expected);
 }
 
@@ -528,6 +531,7 @@ TEST(TestKVCacheOffloadCache, ServesStoredBlockWhileTheWriteIsStillQueued) {
         offload_cache->prefetch({64});
         ASSERT_TRUE(offload_cache->load_into(/*hash=*/64, /*block_index=*/3));
     }
+    ASSERT_TRUE(offload_cache->flush_loads());
     EXPECT_EQ(fixture.cache_manager->read_block(3), expected);
 
     offload_cache->flush();
@@ -674,6 +678,7 @@ TEST(TestKVCacheOffloadCache, AnotherInstanceServesEntriesItNeverWrote) {
     fixture.fill_block(1, /*seed=*/0);
     second->prefetch({42});
     ASSERT_TRUE(second->load_into(/*hash=*/42, /*block_index=*/1));
+    ASSERT_TRUE(second->flush_loads());
     EXPECT_EQ(fixture.cache_manager->read_block(1), expected);
 }
 
@@ -1477,6 +1482,7 @@ TEST(TestKVCacheOffloadCache, LoadingABlockTheSelfEvictingStoreDroppedIsAMiss) {
     offload.cache->prefetch({1, 3});
     EXPECT_FALSE(offload.cache->load_into(/*hash=*/1, /*block_index=*/1));
     ASSERT_TRUE(offload.cache->load_into(/*hash=*/3, /*block_index=*/1));
+    ASSERT_TRUE(offload.cache->flush_loads());
     EXPECT_EQ(fixture.cache_manager->read_block(1), newest);
 }
 
@@ -1531,6 +1537,7 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheDoesNotReadTheStoreForBlocksThatRea
         bool contains(size_t hash) const override { return m_inner.contains(hash); }
         std::vector<bool> probe(const std::vector<size_t>& chain) override { return std::vector<bool>(chain.size(), false); }
         bool load_into(size_t hash, size_t block_index) override { return m_inner.load_into(hash, block_index); }
+        bool flush_loads() override { return m_inner.flush_loads(); }
         KVCacheOffloadCache& m_inner;
     } source(*offload_cache);
 
@@ -1575,6 +1582,7 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheDoesNotHoldTheBlockManagerLockWhile
         }
         void release_prefetched() override { m_inner.release_prefetched(); }
         bool load_into(size_t hash, size_t block_index) override { return m_inner.load_into(hash, block_index); }
+        bool flush_loads() override { return m_inner.flush_loads(); }
 
         void check_lock_is_free() {
             auto reached = std::make_shared<std::atomic<bool>>(false);
@@ -1636,6 +1644,10 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheHoldsTheDevicePhaseGuardOnlyWhileIt
             note("load_into");
             return m_inner.load_into(hash, block_index);
         }
+        bool flush_loads() override {
+            note("flush_loads");
+            return m_inner.flush_loads();
+        }
 
         void note(const std::string& call) {
             const bool free = std::async(std::launch::async, [this] {
@@ -1673,7 +1685,12 @@ TEST(TestKVCacheOffloadCache, WarmPrefixCacheHoldsTheDevicePhaseGuardOnlyWhileIt
 
     EXPECT_EQ(num_guards, 1u);
     EXPECT_EQ(source.events,
-              (std::vector<std::string>{"probe:free", "prefetch:free", "load_into:held", "load_into:held", "load_into:held"}));
+              (std::vector<std::string>{"probe:free",
+                                        "prefetch:free",
+                                        "load_into:held",
+                                        "load_into:held",
+                                        "load_into:held",
+                                        "flush_loads:held"}));
     EXPECT_TRUE(execution_mutex.try_lock());
     execution_mutex.unlock();
 }

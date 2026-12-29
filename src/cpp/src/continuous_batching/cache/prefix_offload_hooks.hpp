@@ -91,7 +91,8 @@ public:
      * @brief Fills a physical cache block with the contents stored for @p hash.
      *
      * Called under the manager and execution locks, so it only serves blocks that are already in memory: queued for
-     * writing, or read ahead by prefetch(). It never reads the store itself.
+     * writing, or read ahead by prefetch(). It never reads the store itself. The source may defer the device write
+     * to flush_loads(); until then the block holds its old contents.
      * @return false if the contents are unavailable, in which case the block is left untouched.
      */
     virtual bool load_into(size_t hash, size_t block_index) = 0;
@@ -109,8 +110,21 @@ public:
         return std::numeric_limits<size_t>::max();
     }
 
-    /// Drops whatever prefetch() read ahead that load_into() did not use.
+    /// Drops whatever prefetch() read ahead that load_into() did not use, and the loads flush_loads() did not write.
     virtual void release_prefetched() {}
+
+    /**
+     * @brief Writes the blocks load_into() accepted since the last call into the device cache.
+     *
+     * A source may defer the device writes of load_into() and batch them here, so that contiguous blocks travel to the
+     * device in one copy per tensor instead of one copy per block. Called under the same locks as load_into(), once per
+     * warm-up round, before any block of the round can be read.
+     * @return false if the write failed; the caller then treats every block load_into() accepted since the last call
+     * as not loaded.
+     */
+    virtual bool flush_loads() {
+        return true;
+    }
 };
 
 /**

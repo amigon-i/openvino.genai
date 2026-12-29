@@ -410,6 +410,13 @@ public:
             }
         }
     }
+
+    /// One state checkpoint is restored per prompt, so batching gains nothing here; see KVCacheManager::write_blocks.
+    void write_blocks(const std::vector<std::pair<size_t, std::vector<uint8_t>>>& blocks) {
+        for (const auto& [block_id, block_data] : blocks) {
+            write_block(block_id, block_data);
+        }
+    }
 };
 
 }  // namespace ov::genai

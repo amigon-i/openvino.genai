@@ -2951,6 +2951,15 @@ public:
             }
         } chain_release{*this, lock, chain, pinned};
 
+        // The blocks the current round took from the source, by their place in `chain`, so that a failed
+        // flush_loads() can take them back out.
+        struct LoadedBlock {
+            size_t chain_index;
+            size_t hash;
+            size_t tokens;
+        };
+        std::vector<LoadedBlock> loaded_this_round;
+
         // Blocks to read ahead for the walk, in chain order, so that they are read in one batch and not one by one.
         const auto note_to_load = [&](std::vector<size_t>& to_load, size_t hash) {
             if (m_allocator.has_cached_block(hash, m_prefix_hash_to_cached_blocks)) {
@@ -2999,11 +3008,31 @@ public:
             }
 
             chain.push_back(std::move(blocks));
+            loaded_this_round.push_back(LoadedBlock{chain.size() - 1, hash, block_tokens});
             ++num_restored;
             if (stats != nullptr) {
                 stats->store_hit_tokens += block_tokens;
             }
             return true;
+        };
+
+        // The source may write the blocks of a round into the device cache only in flush_loads(). If that fails, no
+        // block it accepted in the round holds its contents, so each of them is dropped like a failed load_into().
+        // Device hits of the round stay in the chain: they are valid, and the restore stops at the first missing hash.
+        const auto drop_loaded_this_round = [&]() {
+            for (auto it = loaded_this_round.rbegin(); it != loaded_this_round.rend(); ++it) {
+                OPENVINO_ASSERT(it->chain_index < chain.size(), "A block loaded in this round is missing from the chain");
+                BlocksPerLayer blocks = std::move(chain[it->chain_index]);
+                chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(it->chain_index));
+                m_prefix_hash_to_cached_blocks.erase(it->hash);
+                unregister_cached_hash(it->hash);
+                m_allocator.free_uncached(blocks);
+                --num_restored;
+                if (stats != nullptr) {
+                    stats->store_hit_tokens -= it->tokens;
+                }
+            }
+            loaded_this_round.clear();
         };
 
         // The source reads ahead only so many blocks at once, so a long chain is walked in rounds. A round reads its
@@ -3048,6 +3077,12 @@ public:
                     break;
                 }
             }
+            // The blocks of this round become readable only once the source has written them all.
+            if (!source.flush_loads()) {
+                drop_loaded_this_round();
+                chain_ended = true;
+            }
+            loaded_this_round.clear();
             next = batch_end;
         }
 

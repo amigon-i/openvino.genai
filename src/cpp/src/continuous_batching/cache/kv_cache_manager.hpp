@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <utility>
 #include <vector>
 #include <list>
 #include <cstdint>
@@ -433,6 +435,63 @@ public:
         }
     }
 
+    /**
+     * @brief Writes many blocks, with one device copy per tensor for each run of consecutive physical blocks.
+     *
+     * write_block() issues two blocking device copies per layer for every block, and on a GPU each copy has a fixed
+     * cost whatever its size, so a long prefix restore spends most of its time on copy overhead. Here a run of N
+     * consecutive physical blocks is gathered per tensor on the host and sent in one copy.
+     * @param blocks (physical block, contents) pairs; the vector is sorted in place by physical block.
+     */
+    void write_blocks(std::vector<std::pair<size_t, std::vector<uint8_t>>>& blocks) {
+        if (blocks.empty()) {
+            return;
+        }
+        const KVCacheDiskLayout layout = get_block_layout();
+        for (const auto& [block_id, block_data] : blocks) {
+            OPENVINO_ASSERT(block_id < m_num_allocated_kv_blocks, "Invalid KV cache block ID ", block_id);
+            OPENVINO_ASSERT(block_data.size() == layout.get_slot_size(),
+                            "Unexpected KV cache block byte size: got ", block_data.size(),
+                            ", expected ", layout.get_slot_size());
+        }
+        std::sort(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        if (!m_context) {
+            // Host memory: a memcpy per block is already cheap.
+            for (const auto& [block_id, block_data] : blocks) {
+                write_block(block_id, block_data);
+            }
+            return;
+        }
+        std::vector<uint8_t> run_buffer;
+        size_t num_runs = 0;
+        for (size_t begin = 0; begin < blocks.size(); ++num_runs) {
+            size_t end = begin + 1;
+            while (end < blocks.size() && blocks[end].first == blocks[end - 1].first + 1) {
+                ++end;
+            }
+            const size_t count = end - begin;
+            for (size_t layer = 0; layer < m_num_layers; ++layer) {
+                for (const bool is_key : {true, false}) {
+                    const auto segment = is_key ? layout.get_key_segment(layer) : layout.get_value_segment(layer);
+                    run_buffer.resize(count * segment.size);
+                    for (size_t i = 0; i < count; ++i) {
+                        std::memcpy(run_buffer.data() + i * segment.size,
+                                    blocks[begin + i].second.data() + segment.offset,
+                                    segment.size);
+                    }
+                    copy_run_to_tensor(is_key ? m_key_cache[layer] : m_value_cache[layer],
+                                       blocks[begin].first, count, run_buffer.data(), segment.size);
+                }
+            }
+            begin = end;
+        }
+        GENAI_DEBUG("[KV_TRACE] KVCacheManager write_blocks blocks=%zu runs=%zu device_copies=%zu",
+                    blocks.size(),
+                    num_runs,
+                    num_runs * 2 * m_num_layers);
+    }
 
 private:
     static size_t get_block_byte_size(const ov::PartialShape& cache_shape, const ov::element::Type& precision) {
@@ -499,6 +558,23 @@ private:
         std::memcpy(destination, source, block_bytes);
     }
 
+    /// Copies @p count consecutive blocks starting at @p first_block from host memory into a device tensor at once.
+    static void copy_run_to_tensor(ov::Tensor& tensor,
+                                   size_t first_block,
+                                   size_t count,
+                                   const uint8_t* source,
+                                   size_t block_bytes) {
+        assert_block_stride(tensor, block_bytes);
+        const ov::Shape shape = tensor.get_shape();
+        ov::Coordinate begin(shape.size(), 0);
+        ov::Coordinate end(shape.begin(), shape.end());
+        begin[0] = first_block;
+        end[0] = first_block + count;
+        ov::Shape run_shape = shape;
+        run_shape[0] = count;
+        ov::Tensor source_view(tensor.get_element_type(), run_shape, const_cast<uint8_t*>(source));
+        ov::RemoteTensor(tensor.as<ov::RemoteTensor>(), begin, end).copy_from(source_view);
+    }
 
 public:
 

@@ -159,6 +159,7 @@ TEST(TestLinearAttentionOffloadCache, LoadsStoredContentsIntoAnotherBlock) {
 
     offload_cache->prefetch({77});
     ASSERT_TRUE(offload_cache->load_into(/*hash=*/77, /*block_index=*/2));
+    ASSERT_TRUE(offload_cache->flush_loads());
 
     EXPECT_EQ(fixture.cache_manager->read_block(2), expected);
     EXPECT_EQ(offload_cache->get_statistics().num_loaded, 1);
@@ -348,6 +349,7 @@ TEST(TestLinearAttentionOffloadCache, AnotherInstanceServesEntriesItNeverWrote) 
     fixture.fill_block(1, /*seed=*/0);
     second->prefetch({42});
     ASSERT_TRUE(second->load_into(/*hash=*/42, /*block_index=*/1));
+    ASSERT_TRUE(second->flush_loads());
     EXPECT_EQ(fixture.cache_manager->read_block(1), expected);
 }
 

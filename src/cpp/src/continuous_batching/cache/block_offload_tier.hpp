@@ -228,14 +228,9 @@ public:
         try {
             if (const QueuedStore* queued = find_queued(hash)) {
                 // Still on its way to disk, so the staging copy is the closest source. Copied out now, under
-                // the lock, since the writer thread could pop this entry as soon as the lock below is released.
+                // the lock, since the writer thread could pop this entry as soon as the lock is released.
                 staging = queued->data;
                 GENAI_DEBUG("%s load hash=%zu source=staging physical_block=%zu", Traits::kClassName, hash, block_index);
-                // The device write is not a plugin call, but releasing the lock for it too keeps this path
-                // consistent with the disk path below and matches the ABI's "no host lock held" contract.
-                lock.unlock();
-                m_cache_manager.write_block(block_index, staging);
-                lock.lock();
             } else {
                 // Callers hold the block manager lock, so the store is not read here: only prefetch() reads it,
                 // without any host lock. A block it did not bring (over its memory budget, or lost) is a miss.
@@ -247,22 +242,37 @@ public:
                 staging = std::move(prefetched->second);
                 m_prefetched.erase(prefetched);
                 GENAI_DEBUG("%s load hash=%zu source=disk physical_block=%zu", Traits::kClassName, hash, block_index);
-
-                lock.unlock();
-                m_cache_manager.write_block(block_index, staging);
-                lock.lock();
             }
+            // The device write is deferred to flush_loads(), which writes the blocks of a warm-up round together.
+            m_pending_loads.emplace_back(block_index, std::move(staging));
         } catch (const std::exception& error) {
             GENAI_WARN("%s load failed for hash %zu: %s", Traits::kKind, hash, error.what());
-            // The write above runs with the lock released, so an exception from it arrives here unlocked.
-            if (!lock.owns_lock()) {
-                lock.lock();
-            }
             ++m_statistics.num_failed;
             return false;
         }
+        return true;
+    }
 
-        ++m_statistics.num_loaded;
+    bool flush_loads() override {
+        std::vector<std::pair<std::size_t, std::vector<uint8_t>>> pending;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            pending.swap(m_pending_loads);
+        }
+        if (pending.empty()) {
+            return true;
+        }
+        // Written with m_mutex released, so the writer thread is not held up by the device copies.
+        try {
+            m_cache_manager.write_blocks(pending);
+        } catch (const std::exception& error) {
+            GENAI_WARN("%s load of %zu blocks failed: %s", Traits::kKind, pending.size(), error.what());
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_statistics.num_failed += pending.size();
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_statistics.num_loaded += pending.size();
         return true;
     }
 
@@ -307,6 +317,8 @@ public:
     void release_prefetched() override {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_prefetched.clear();
+        // Loads of a round that ended before flush_loads() name physical blocks the caller has already given back.
+        m_pending_loads.clear();
     }
 
     /// Bounds the memory one prefetch() holds before the warm-up copies the blocks into the device cache.
@@ -662,6 +674,8 @@ private:
     }
     // Blocks read ahead by prefetch() and not yet consumed by load_into().
     std::unordered_map<std::size_t, std::vector<uint8_t>> m_prefetched;
+    // Blocks load_into() accepted that flush_loads() has not written to the device yet: (physical block, contents).
+    std::vector<std::pair<std::size_t, std::vector<uint8_t>>> m_pending_loads;
     Statistics m_statistics;
     bool m_reclamation_paused = false;
     bool m_stopping = false;
